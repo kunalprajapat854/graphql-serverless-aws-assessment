@@ -38,21 +38,21 @@ jobs:
         run: |
           npm ci
           npm test
-          npm run lint
+          npm run typecheck
 
       - name: ECS server tests and lint
         working-directory: graphql-server
         run: |
           npm ci
           npm test
-          npm run lint
+          npm run typecheck
 
       - name: Frontend tests, lint and build
         working-directory: frontend
         run: |
           npm ci
           npm test
-          npm run lint
+          npm run typecheck
           npm run build
 
   deploy:
