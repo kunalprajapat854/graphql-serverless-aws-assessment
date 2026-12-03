@@ -1,0 +1,192 @@
+name: CI/CD - GraphQL Serverless AWS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  PROJECT: gqlassess
+  ECS_REPOSITORY: gqlassess-graphql-server
+  ECS_CLUSTER: gqlassess-cluster
+  ECS_SERVICE: gqlassess-graphql-server
+  ECS_STACK: gqlassess-ecs
+  BACKEND_STACK: gqlassess-backend
+  FRONTEND_STACK: gqlassess-frontend
+
+jobs:
+  test:
+    name: Test and validate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Backend tests and lint
+        working-directory: backend
+        run: |
+          npm ci
+          npm test
+          npm run lint
+
+      - name: ECS server tests and lint
+        working-directory: graphql-server
+        run: |
+          npm ci
+          npm test
+          npm run lint
+
+      - name: Frontend tests, lint and build
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run lint
+          npm run build
+
+  deploy:
+    name: Deploy to AWS
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::065148797582:role/gqlassess-github-actions-deploy
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Deploy Lambda and AppSync
+        working-directory: backend
+        run: |
+          npm ci
+          sam build --template-file template.yaml
+          sam deploy \
+            --template-file .aws-sam/build/template.yaml \
+            --stack-name "$BACKEND_STACK" \
+            --region "$AWS_REGION" \
+            --capabilities CAPABILITY_IAM \
+            --resolve-s3 \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides \
+              Project="$PROJECT" \
+              GraphqlServerHost=internal-gqlassess-internal-alb-1712074552.ap-south-1.elb.amazonaws.com
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push ECS Docker image
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --push \
+            --tag "$ECR_REGISTRY/$ECS_REPOSITORY:$IMAGE_TAG" \
+            graphql-server
+
+      - name: Deploy ECS service
+        run: |
+          aws cloudformation deploy \
+            --template-file infrastructure/ecs.yaml \
+            --stack-name "$ECS_STACK" \
+            --region "$AWS_REGION" \
+            --capabilities CAPABILITY_IAM \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides \
+              Project="$PROJECT" \
+              ImageTag="${GITHUB_SHA}"
+
+          aws ecs wait services-stable \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --region "$AWS_REGION"
+
+      - name: Get frontend configuration from CloudFormation
+        run: |
+          GRAPHQL_URL=$(aws cloudformation describe-stacks \
+            --stack-name "$BACKEND_STACK" \
+            --region "$AWS_REGION" \
+            --query "Stacks[0].Outputs[?OutputKey=='GraphQLUrl'].OutputValue | [0]" \
+            --output text)
+
+          API_KEY=$(aws cloudformation describe-stacks \
+            --stack-name "$BACKEND_STACK" \
+            --region "$AWS_REGION" \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiKey'].OutputValue | [0]" \
+            --output text)
+
+          BUCKET=$(aws cloudformation describe-stacks \
+            --stack-name "$FRONTEND_STACK" \
+            --region "$AWS_REGION" \
+            --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue | [0]" \
+            --output text)
+
+          DISTRIBUTION_ID=$(aws cloudformation describe-stacks \
+            --stack-name "$FRONTEND_STACK" \
+            --region "$AWS_REGION" \
+            --query "Stacks[0].Outputs[?OutputKey=='DistributionId'].OutputValue | [0]" \
+            --output text)
+
+          echo "::add-mask::$API_KEY"
+          echo "VITE_GRAPHQL_URL=$GRAPHQL_URL" >> "$GITHUB_ENV"
+          echo "VITE_API_KEY=$API_KEY" >> "$GITHUB_ENV"
+          echo "FRONTEND_BUCKET=$BUCKET" >> "$GITHUB_ENV"
+          echo "CLOUDFRONT_DISTRIBUTION=$DISTRIBUTION_ID" >> "$GITHUB_ENV"
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Deploy frontend to S3
+        working-directory: frontend
+        run: |
+          aws s3 sync dist/ "s3://$FRONTEND_BUCKET" \
+            --delete \
+            --exclude "index.html" \
+            --cache-control "public,max-age=31536000,immutable" \
+            --region "$AWS_REGION"
+
+          aws s3 cp dist/index.html \
+            "s3://$FRONTEND_BUCKET/index.html" \
+            --cache-control "no-cache" \
+            --content-type "text/html" \
+            --region "$AWS_REGION"
+
+      - name: Invalidate CloudFront cache
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "$CLOUDFRONT_DISTRIBUTION" \
+            --paths "/*"
