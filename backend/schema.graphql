@@ -1,0 +1,46 @@
+type User {
+  id: ID!
+  name: String!
+  email: String!
+  createdAt: AWSDateTime
+}
+
+type ServerStats {
+  userCount: Int!
+  servedBy: String!
+  serverTime: String!
+}
+
+input CreateUserInput {
+  name: String!
+  email: AWSEmail!
+}
+
+input UpdateUserInput {
+  id: ID!
+  name: String
+  email: AWSEmail
+}
+
+type Query {
+  getUsers: [User!]!
+  getUser(id: ID!): User
+  getServerStats: ServerStats!
+}
+
+type Mutation {
+  createUser(input: CreateUserInput!): User!
+  updateUser(input: UpdateUserInput!): User
+  deleteUser(id: ID!): User
+}
+
+type Subscription {
+  onUserCreated: User
+    @aws_subscribe(mutations: ["createUser"])
+}
+
+schema {
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}

@@ -1,0 +1,338 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: gqlassess Lambda and AppSync backend
+
+Parameters:
+  Project:
+    Type: String
+    Default: gqlassess
+
+  GraphqlServerHost:
+    Type: String
+    Default: not-deployed-yet
+    Description: Internal ALB DNS name; update after ECS deployment
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures:
+      - arm64
+    MemorySize: 256
+    Timeout: 10
+    Tracing: Active
+    AutoPublishAlias: live
+    VpcConfig:
+      SubnetIds:
+        - !ImportValue gqlassess-SubnetA
+        - !ImportValue gqlassess-SubnetB
+      SecurityGroupIds:
+        - !ImportValue gqlassess-LambdaSG
+    Environment:
+      Variables:
+        DB_HOST: !ImportValue gqlassess-DbHost
+        DB_NAME: appdb
+        DB_SECRET_ARN: !ImportValue gqlassess-DbSecretArn
+        GRAPHQL_SERVER_HOST: !Ref GraphqlServerHost
+    LoggingConfig:
+      LogFormat: JSON
+
+Resources:
+
+  GetUsersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: getUsers.handler
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !ImportValue gqlassess-DbSecretArn
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/getUsers.ts
+
+  GetUserFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: getUser.handler
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !ImportValue gqlassess-DbSecretArn
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/getUser.ts
+
+  CreateUserFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: createUser.handler
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !ImportValue gqlassess-DbSecretArn
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/createUser.ts
+
+  UpdateUserFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: updateUser.handler
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !ImportValue gqlassess-DbSecretArn
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/updateUser.ts
+
+  DeleteUserFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: deleteUser.handler
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !ImportValue gqlassess-DbSecretArn
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/deleteUser.ts
+
+  GetServerStatsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: getServerStats.handler
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/getServerStats.ts
+
+  MigrateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: migrate.handler
+      Timeout: 30
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !ImportValue gqlassess-DbSecretArn
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/migrate.ts
+
+  GraphQLApi:
+    Type: AWS::AppSync::GraphQLApi
+    Properties:
+      Name: !Sub '${Project}-api'
+      AuthenticationType: API_KEY
+      XrayEnabled: true
+      LogConfig:
+        CloudWatchLogsRoleArn: !GetAtt AppSyncLogsRole.Arn
+        FieldLogLevel: ERROR
+
+  ApiKey:
+    Type: AWS::AppSync::ApiKey
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      Description: Public web client key
+
+  Schema:
+    Type: AWS::AppSync::GraphQLSchema
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      DefinitionS3Location: schema.graphql
+
+  AppSyncLogsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: appsync.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSAppSyncPushToCloudWatchLogs
+
+  AppSyncInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: appsync.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: invoke-live-lambda-aliases
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !Ref GetUsersFunction.Alias
+                  - !Ref GetUserFunction.Alias
+                  - !Ref CreateUserFunction.Alias
+                  - !Ref UpdateUserFunction.Alias
+                  - !Ref DeleteUserFunction.Alias
+                  - !Ref GetServerStatsFunction.Alias
+
+  GetUsersDS:
+    Type: AWS::AppSync::DataSource
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      Name: GetUsersDS
+      Type: AWS_LAMBDA
+      ServiceRoleArn: !GetAtt AppSyncInvokeRole.Arn
+      LambdaConfig:
+        LambdaFunctionArn: !Ref GetUsersFunction.Alias
+
+  GetUsersResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: Schema
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      TypeName: Query
+      FieldName: getUsers
+      DataSourceName: !GetAtt GetUsersDS.Name
+
+  GetUserDS:
+    Type: AWS::AppSync::DataSource
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      Name: GetUserDS
+      Type: AWS_LAMBDA
+      ServiceRoleArn: !GetAtt AppSyncInvokeRole.Arn
+      LambdaConfig:
+        LambdaFunctionArn: !Ref GetUserFunction.Alias
+
+  GetUserResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: Schema
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      TypeName: Query
+      FieldName: getUser
+      DataSourceName: !GetAtt GetUserDS.Name
+
+  GetServerStatsDS:
+    Type: AWS::AppSync::DataSource
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      Name: GetServerStatsDS
+      Type: AWS_LAMBDA
+      ServiceRoleArn: !GetAtt AppSyncInvokeRole.Arn
+      LambdaConfig:
+        LambdaFunctionArn: !Ref GetServerStatsFunction.Alias
+
+  GetServerStatsResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: Schema
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      TypeName: Query
+      FieldName: getServerStats
+      DataSourceName: !GetAtt GetServerStatsDS.Name
+
+  CreateUserDS:
+    Type: AWS::AppSync::DataSource
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      Name: CreateUserDS
+      Type: AWS_LAMBDA
+      ServiceRoleArn: !GetAtt AppSyncInvokeRole.Arn
+      LambdaConfig:
+        LambdaFunctionArn: !Ref CreateUserFunction.Alias
+
+  CreateUserResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: Schema
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      TypeName: Mutation
+      FieldName: createUser
+      DataSourceName: !GetAtt CreateUserDS.Name
+
+  UpdateUserDS:
+    Type: AWS::AppSync::DataSource
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      Name: UpdateUserDS
+      Type: AWS_LAMBDA
+      ServiceRoleArn: !GetAtt AppSyncInvokeRole.Arn
+      LambdaConfig:
+        LambdaFunctionArn: !Ref UpdateUserFunction.Alias
+
+  UpdateUserResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: Schema
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      TypeName: Mutation
+      FieldName: updateUser
+      DataSourceName: !GetAtt UpdateUserDS.Name
+
+  DeleteUserDS:
+    Type: AWS::AppSync::DataSource
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      Name: DeleteUserDS
+      Type: AWS_LAMBDA
+      ServiceRoleArn: !GetAtt AppSyncInvokeRole.Arn
+      LambdaConfig:
+        LambdaFunctionArn: !Ref DeleteUserFunction.Alias
+
+  DeleteUserResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: Schema
+    Properties:
+      ApiId: !GetAtt GraphQLApi.ApiId
+      TypeName: Mutation
+      FieldName: deleteUser
+      DataSourceName: !GetAtt DeleteUserDS.Name
+
+Outputs:
+  GraphQLUrl:
+    Value: !GetAtt GraphQLApi.GraphQLUrl
+
+  GraphQLApiId:
+    Value: !GetAtt GraphQLApi.ApiId
+
+  ApiKey:
+    Value: !GetAtt ApiKey.ApiKey
+
+  MigrateFunction:
+    Value: !Ref MigrateFunction
