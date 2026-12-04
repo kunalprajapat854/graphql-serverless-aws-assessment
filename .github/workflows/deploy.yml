@@ -38,7 +38,7 @@ jobs:
         run: |
           npm ci
           npm test
-          npm run typecheck
+          npm run lint
 
       - name: ECS server tests and lint
         working-directory: graphql-server
@@ -52,7 +52,7 @@ jobs:
         run: |
           npm ci
           npm test
-          npm run typecheck
+          npm run lint
           npm run build
 
   deploy:
@@ -73,6 +73,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Setup AWS SAM CLI
+        uses: aws-actions/setup-sam@v3
+        with:
+          use-installer: true
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v4
